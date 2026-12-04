@@ -19,10 +19,11 @@
     "check": "tsc --noEmit"
   },
   "devDependencies": {
-    "@effect/platform-node": "4.0.3",
+    "@alchemy.run/cloudflare": "2.0.0-beta.88",
+    "@effect/platform-node": "4.2.0",
     "@types/node": "25.9.3",
-    "alchemy": "2.0.0-beta.81",
-    "effect": "4.0.3",
+    "alchemy": "2.0.0-beta.88",
+    "effect": "4.2.0",
     "esbuild": "0.28.2",
     "typescript": "6.0.3"
   }

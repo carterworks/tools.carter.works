@@ -1,0 +1,224 @@
+/// Air around the car. Stam 1999: advect, add forces, project. On a staggered grid, with MacCormack advection (Selle et
+/// al. 2008): in full for the fog, which keeps the threads it winds up thin, and at part strength for the wind, where
+/// all of it leaves stripes along the grid.
+namespace fog
+
+const OVER: f32 = 1.75
+
+/// Cells the car fills, and a wall one cell thick around the edge. No air crosses it, so nothing smears in from outside.
+pub fn mark(mut solid: [u8], g: Grid, h: f32, q: Car) {
+    for j in 0..g.ny {
+        let y = (j.to_f32() + 0.5) * h
+        let close = std.f32.abs(y - q.y) < REACH
+        let edge = j == 0 || j + 1 == g.ny
+        for i in 0..g.nx {
+            let x = (i.to_f32() + 0.5) * h
+            let shut = edge || i == 0 || i + 1 == g.nx || (close && std.f32.abs(x - q.x) < REACH && q.inside(x, y))
+            solid[j * g.nx + i] = if shut { 1u8 } else { 0u8 }
+        }
+    }
+}
+
+/// Air on the car's surface moves with the car; air on the outer wall stays put.
+@overflow(wrap)
+pub fn walls(mut u: [f32], mut v: [f32], s: [u8], g: Grid, h: f32, q: Car) {
+    for j in 1..g.ny {
+        let y = (j.to_f32() + 0.5) * h
+        if std.f32.abs(y - q.y) > REACH + 2.0 * h { continue }
+        for i in 1..g.nx {
+            let c = j * g.nx + i
+            if (s[c] | s[c - 1]) != 0u8 { u[c] = q.vx - q.spin * (y - q.y) }
+            if (s[c] | s[c - g.nx]) != 0u8 { v[c] = q.vy + q.spin * ((i.to_f32() + 0.5) * h - q.x) }
+        }
+    }
+    let last = (g.ny - 1) * g.nx
+    for i in 0..g.nx {
+        for c in [i, g.nx + i, last + i] { v[c] = 0.0 }
+        for c in [i, last + i] { u[c] = 0.0 }
+    }
+    for j in 0..g.ny {
+        let c = j * g.nx
+        for k in [c, c + 1, c + g.nx - 1] { u[k] = 0.0 }
+        for k in [c, c + g.nx - 1] { v[k] = 0.0 }
+    }
+}
+
+@inline(always)
+priv fn load(f: [f32], c: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(f, c) }
+
+/// The wind where four of a field's own samples sit. `part`: 0 x faces, 1 y faces, 2 cell centres.
+@inline(always) @overflow(wrap)
+priv fn here(part: u64, u: [f32], v: [f32], n: u64, c: u64) -> (simd<f32, 4>, simd<f32, 4>) {
+    let quarter = four(0.25)
+    if part == 0 { return (load(u, c), mul(quarter, add(add(load(v, c), load(v, c + n)), add(load(v, c - 1), load(v, c + n - 1))))) }
+    if part == 1 { return (mul(quarter, add(add(load(u, c), load(u, c + 1)), add(load(u, c - n), load(u, c - n + 1)))), load(v, c)) }
+    (mul(four(0.5), add(load(u, c), load(u, c + 1))), mul(four(0.5), add(load(v, c), load(v, c + n))))
+}
+
+/// Carry one component of the wind along the wind for one step. Edge cells belong to the wall and are left alone.
+@inline(always) @overflow(wrap)
+priv fn carry(part: u64, f: [f32], u: [f32], v: [f32], g: Grid, s: f32, sharp: f32, mut est: [f32], mut out: [f32]) {
+    let sx = four(if part == 0 { 0.0 } else { 0.5 })
+    let sy = four(if part == 1 { 0.0 } else { 0.5 })
+    let half = four(0.5)
+    let step = four(s)
+    let last = g.nx - 5
+    let _ = std.slice.copy_from(mut est, f)
+    for j in 1..g.ny - 1 {
+        let y = four(j.to_u32().to_f32())
+        let i = 1u64
+        while true {
+            let c = j * g.nx + i
+            let a = here(part, u, v, g.nx, c)
+            let x = run(i)
+            let mx = sub(add(x, sx), mul(mul(half, step), a.0))
+            let my = sub(add(y, sy), mul(mul(half, step), a.1))
+            let bx = mul(step, taps(u, g, mx, sub(my, half)).blend())
+            let by = mul(step, taps(v, g, sub(mx, half), my).blend())
+            std.simd.f32x4.store_slice(taps(f, g, sub(x, bx), sub(y, by)).blend(), mut est, c)
+            if i == last { break }
+            i = std.num.min(i + 4, last)
+        }
+    }
+    for j in 1..g.ny - 1 {
+        let y = four(j.to_u32().to_f32())
+        let i = 1u64
+        while true {
+            let c = j * g.nx + i
+            let a = here(part, u, v, g.nx, c)
+            let x = run(i)
+            let ax = mul(step, a.0)
+            let ay = mul(step, a.1)
+            let e = load(est, c)
+            let from = taps(f, g, sub(x, ax), sub(y, ay))
+            let again = taps(est, g, add(x, ax), add(y, ay)).blend()
+            let better = add(e, mul(four(0.5 * sharp), sub(load(f, c), again)))
+            std.simd.f32x4.store_slice(within(better, std.simd.f32x4.min(from.low(), e), std.simd.f32x4.max(from.high(), e)), mut out, c)
+            if i == last { break }
+            i = std.num.min(i + 4, last)
+        }
+    }
+}
+
+@overflow(wrap)
+pub fn advect(mut u: [f32], mut v: [f32], g: Grid, s: f32, mut est: [f32], mut a: [f32], mut b: [f32]) {
+    carry(0, u, u, v, g, s, 0.7, mut est, mut a)
+    carry(1, v, u, v, g, s, 0.7, mut est, mut b)
+    for j in 1..g.ny - 1 {
+        let c = j * g.nx
+        for i in c + 1..c + g.nx - 1 {
+            u[i] = a[i]
+            v[i] = b[i]
+        }
+    }
+}
+
+/// How far, in cells, the air at each cell centre came this step.
+@overflow(wrap)
+pub fn drift(u: [f32], v: [f32], g: Grid, s: f32, mut dx: [f32], mut dy: [f32]) {
+    std.slice.fill(mut dx, 0.0f32)
+    std.slice.fill(mut dy, 0.0f32)
+    let half = four(0.5)
+    let step = four(s)
+    let last = g.nx - 5
+    for j in 1..g.ny - 1 {
+        let y = four(j.to_u32().to_f32())
+        let i = 1u64
+        while true {
+            let c = j * g.nx + i
+            let a = here(2, u, v, g.nx, c)
+            let mx = sub(add(run(i), half), mul(mul(half, step), a.0))
+            let my = sub(add(y, half), mul(mul(half, step), a.1))
+            std.simd.f32x4.store_slice(mul(step, taps(u, g, mx, sub(my, half)).blend()), mut dx, c)
+            std.simd.f32x4.store_slice(mul(step, taps(v, g, sub(mx, half), my).blend()), mut dy, c)
+            if i == last { break }
+            i = std.num.min(i + 4, last)
+        }
+    }
+}
+
+/// Room for one row of one colour. The four spare places stay zero, so a sweep can run past the end of a row.
+@inline(always)
+pub fn Grid.half(g: Grid) -> u64 { g.nx / 2 + 4 }
+
+/// What each sweep needs to know: how much air each cell gains, and one over its open sides. Pressure inside anything
+/// solid stays zero, so a sweep can add up all four neighbours without asking which are open.
+@overflow(wrap)
+priv fn needs(u: [f32], v: [f32], s: [u8], g: Grid, h: f32, colour: u64, mut mine: [f32], mut need: [f32], mut open: [f32]) {
+    for j in 1..g.ny - 1 {
+        let r = (j + colour) % 2
+        for m in (1 - r)..(g.nx / 2 - r) {
+            let c = j * g.nx + 2 * m + r
+            let o = j * g.half() + m
+            if s[c] != 0u8 { mine[o] = 0.0; need[o] = 0.0; open[o] = 0.0; continue }
+            let shut = s[c - 1] + s[c + 1] + s[c - g.nx] + s[c + g.nx]
+            need[o] = h * (u[c + 1] - u[c] + v[c + g.nx] - v[c])
+            open[o] = if shut > 3u8 { 0.0 } else { 1.0 / (4u8 - shut).to_f32() }
+        }
+    }
+}
+@overflow(wrap)
+priv fn sweep(mut mine: [f32], other: [f32], need: [f32], open: [f32], g: Grid, colour: u64) {
+    let half = g.half()
+    let wide = g.nx / 2
+    let over = four(OVER)
+    for j in 1..g.ny - 1 {
+        let r = (j + colour) % 2
+        let row = j * half
+        let m = row
+        while m < row + wide {
+            let was = load(mine, m)
+            let sum = add(add(load(other, m + r - 1), load(other, m + r)), add(load(other, m - half), load(other, m + half)))
+            let to = mul(sub(sum, load(need, m)), load(open, m))
+            std.simd.f32x4.store_slice(add(was, mul(over, sub(to, was))), mut mine, m)
+            m += 4
+        }
+    }
+}
+
+/// Take out whatever makes the air pile up or thin out, by red-black over-relaxation from last step's pressure.
+@overflow(wrap)
+pub fn project(mut u: [f32], mut v: [f32], s: [u8], g: Grid, h: f32, sweeps: u64, mut red: [f32], mut black: [f32], mut dred: [f32], mut dblack: [f32], mut ored: [f32], mut oblack: [f32]) {
+    let half = g.half()
+    needs(u, v, s, g, h, 0, mut red, mut dred, mut ored)
+    needs(u, v, s, g, h, 1, mut black, mut dblack, mut oblack)
+    for _ in 0..sweeps {
+        sweep(mut red, black, dred, ored, g, 0)
+        sweep(mut black, red, dblack, oblack, g, 1)
+    }
+    let k = 1.0 / h
+    for j in 1..g.ny - 1 {
+        for i in 1..g.nx - 1 {
+            let c = j * g.nx + i
+            if s[c] != 0u8 { continue }
+            let o = j * half + i / 2
+            let left = j * half + (i - 1) / 2
+            let even = (i + j) % 2 == 0
+            let p = if even { red[o] } else { black[o] }
+            if s[c - 1] == 0u8 { u[c] = u[c] - k * (p - (if even { black[left] } else { red[left] })) }
+            if s[c - g.nx] == 0u8 { v[c] = v[c] - k * (p - (if even { black[o - half] } else { red[o - half] })) }
+        }
+    }
+}
+
+/// Wind dies away slowly once the car has gone.
+pub fn settle(mut w: [f32], keep: f32) {
+    for c in 0..w.len() { w[c] = keep * w[c] }
+}
+
+/// How far from incompressible the air is: the root mean square of divergence times the step.
+@overflow(wrap)
+pub fn leak(u: [f32], v: [f32], s: [u8], g: Grid, step: f32) -> f32 {
+    let sum = 0.0f64
+    let n = 1.0f64
+    for j in 1..g.ny - 1 {
+        for i in 1..g.nx - 1 {
+            let c = j * g.nx + i
+            if s[c] != 0u8 { continue }
+            let d = (u[c + 1] - u[c] + v[c + g.nx] - v[c]) * step
+            sum += (d * d).to_f64()
+            n += 1.0
+        }
+    }
+    std.f64.sqrt(sum / n).to_f32()
+}

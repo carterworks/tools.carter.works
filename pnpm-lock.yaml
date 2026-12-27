@@ -202,6 +202,8 @@ importers:
 
   packages/discord-text-image-worker: {}
 
+  packages/fog-wake: {}
+
   packages/gamebook-viewer:
     dependencies:
       elkjs:
@@ -220,6 +222,9 @@ importers:
       '@tools/discord-text-image-worker':
         specifier: workspace:*
         version: link:../discord-text-image-worker
+      '@tools/fog-wake':
+        specifier: workspace:*
+        version: link:../fog-wake
       '@tools/gamebook-viewer':
         specifier: workspace:*
         version: link:../gamebook-viewer

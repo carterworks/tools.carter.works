@@ -1,0 +1,92 @@
+/// What the grid is too coarse to grow by itself: curls peeling off the car's rear corners on alternate sides, the way
+/// any blunt body sheds them. Each spins up over a tenth of a second and is then left to the solver.
+namespace fog
+
+const YOUNG: f32 = 0.1
+pub const EDDIES: u64 = 8
+pub const EDDY: u64 = 5
+
+/// A disc of radius `r` whose rim turns at `turn` metres a second.
+@derive(Copy)
+pub struct Eddy { x: f32, y: f32, r: f32, turn: f32, t: f32 }
+
+@inline
+priv fn slot(k: u64) -> u64 { CAR + EDDY * k }
+@inline
+priv fn Eddy.load(d: [f32], k: u64) -> Eddy {
+    let o = slot(k)
+    Eddy { x: d[o], y: d[o + 1], r: d[o + 2], turn: d[o + 3], t: d[o + 4] }
+}
+@inline
+priv fn young(e: Eddy, now: f32) -> bool { e.r > 0.0 && now - e.t < YOUNG }
+
+/// Let go of the next curl once the car has gone far enough since the last.
+pub fn shed(q: Car, mut table: [f32], dt: f32, swirl: f32, seed: u32) -> Car {
+    let speed = q.speed()
+    if speed < 1.0 { return q }
+    let gone = q.gone + speed * dt
+    if gone < q.gap { return Car { gone, ..q } }
+    let n = q.shed.to_i32()
+    let a = chance(n, 1, seed)
+    let b = chance(n, 2, seed)
+    let side = if n % 2 == 0 { 1.0f32 } else { -1.0f32 }
+    let lx = -1.4 - 0.3 * a
+    let ly = side * (0.55 + 0.25 * b)
+    let r = 0.2 + 0.22 * chance(n, 3, seed)
+    let o = slot(n.to_u64() % EDDIES)
+    table[o] = q.x + q.c * lx - q.s * ly
+    table[o + 1] = q.y + q.s * lx + q.c * ly
+    table[o + 2] = r
+    table[o + 3] = -side * swirl * speed * (0.75 + 0.5 * b)
+    table[o + 4] = q.t
+    Car { gone: 0.0, gap: 0.5 + 0.45 * b, shed: q.shed + 1.0, ..q }
+}
+
+@overflow(wrap)
+pub fn stir(mut u: [f32], mut v: [f32], s: [u8], g: Grid, h: f32, dt: f32, table: [f32], now: f32) {
+    let rate = 0.5 * (1.0 - std.f32.exp(-dt / 0.04))
+    for k in 0..EDDIES {
+        let e = Eddy.load(table, k)
+        if !young(e, now) { continue }
+        let i1 = cl((e.x + 3.0 * e.r) / h, 1.0, g.mx).to_u64()
+        let j1 = cl((e.y + 3.0 * e.r) / h, 1.0, g.my).to_u64()
+        for j in cl((e.y - 3.0 * e.r) / h, 1.0, g.my).to_u64()..j1 {
+            for i in cl((e.x - 3.0 * e.r) / h, 1.0, g.mx).to_u64()..i1 {
+                let c = j * g.nx + i
+                if s[c] != 0u8 { continue }
+                let (x, y) = (i.to_f32() * h - e.x, j.to_f32() * h - e.y)
+                u[c] = u[c] - rate * spun(e, x, y + 0.5 * h) * (y + 0.5 * h)
+                v[c] = v[c] + rate * spun(e, x + 0.5 * h, y) * (x + 0.5 * h)
+            }
+        }
+    }
+}
+@inline
+priv fn spun(e: Eddy, x: f32, y: f32) -> f32 {
+    let d = (x * x + y * y) / (e.r * e.r)
+    e.turn / e.r * std.f32.exp(0.5 - 0.5 * d) * std.f32.max(0.0, 1.0 - d / 9.0)
+}
+
+/// Fresh fog fed to each young curl, off its centre and in streaks, so the turning winds fog and clear air together.
+@overflow(wrap)
+pub fn feed(mut rho: [f32], fine: Grid, h: f32, dt: f32, dye: f32, table: [f32], q: Car, seed: u32) {
+    let rate = dye * (1.0 - std.f32.exp(-dt / 0.04))
+    for k in 0..EDDIES {
+        let e = Eddy.load(table, k)
+        if !young(e, q.t) { continue }
+        let i1 = cl((e.x + 2.5 * e.r) / h, 0.0, fine.mx).to_u64()
+        let j1 = cl((e.y + 2.5 * e.r) / h, 0.0, fine.my).to_u64()
+        for j in cl((e.y - 2.5 * e.r) / h, 0.0, fine.my).to_u64()..j1 {
+            let y = (j.to_f32() + 0.5) * h
+            for i in cl((e.x - 2.5 * e.r) / h, 0.0, fine.mx).to_u64()..i1 {
+                let x = (i.to_f32() + 0.5) * h
+                let (a, b) = ((x - e.x) / e.r, (y - e.y) / e.r + 0.6)
+                let far = a * a + 2.5 * b * b
+                if far > 6.0 || q.inside(x, y) { continue }
+                let c = j * fine.nx + i
+                let streak = sst(-0.05, 0.3, fbm(6.0 * x, 6.0 * y, 2, seed + 7))
+                rho[c] = std.f32.max(rho[c], cl(rho[c] + rate * streak * std.f32.exp(-far), 0.0, 1.5))
+            }
+        }
+    }
+}

@@ -1,0 +1,62 @@
+/// The car: its real outline from above, and how it chases a point on the ground.
+namespace fog
+
+/// Half the car's width every 3 cm along its length, from the film's car mesh.
+const OUTLINE: [f32; 94] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.317, 0.542, 0.58, 0.633, 0.673, 0.713, 0.741, 0.757, 0.767, 0.776, 0.784, 0.792, 0.796, 0.803, 0.807, 0.813, 0.816, 0.821, 0.823, 0.826, 0.828, 0.83, 0.831, 0.832, 0.832, 0.832, 0.832, 0.831, 0.827, 0.816, 0.8, 0.787, 0.771, 0.764, 0.764, 0.764, 0.764, 0.764, 0.764, 0.764, 0.764, 0.764, 0.764, 0.764, 0.764, 0.764, 0.763, 0.763, 0.763, 0.763, 0.763, 0.781, 0.794, 0.804, 0.822, 0.828, 0.83, 0.831, 0.831, 0.83, 0.833, 0.831, 0.825, 0.821, 0.818, 0.814, 0.812, 0.809, 0.806, 0.803, 0.8, 0.797, 0.793, 0.789, 0.783, 0.776, 0.763, 0.742, 0.701, 0.669, 0.622, 0.589, 0.571, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+pub const REACH: f32 = 1.7
+
+const TOP: f32 = 7.5
+const TURN: f32 = 3.2
+const GRIP: f32 = 3.5
+
+/// `c, s` are the heading's cosine and sine; `gone` and `gap` count metres to the next eddy, `shed` how many there were.
+@derive(Copy)
+pub struct Car { x: f32, y: f32, yaw: f32, vx: f32, vy: f32, spin: f32, t: f32, gone: f32, gap: f32, shed: f32, c: f32, s: f32 }
+/// Slots of the shared table that belong to the car; eddies follow.
+pub const CAR: u64 = 10
+
+pub fn Car.load(d: [f32]) -> Car {
+    Car { x: d[0], y: d[1], yaw: d[2], vx: d[3], vy: d[4], spin: d[5], t: d[6], gone: d[7], gap: d[8], shed: d[9], c: std.f32.cos(d[2]), s: std.f32.sin(d[2]) }
+}
+pub fn Car.store(q: Car, mut d: [f32]) {
+    d[0] = q.x
+    d[1] = q.y
+    d[2] = q.yaw
+    d[3] = q.vx
+    d[4] = q.vy
+    d[5] = q.spin
+    d[6] = q.t
+    d[7] = q.gone
+    d[8] = q.gap
+    d[9] = q.shed
+}
+pub fn Car.speed(q: Car) -> f32 { std.f32.sqrt(q.vx * q.vx + q.vy * q.vy) }
+
+/// Is this point, in metres, inside the car's real outline?
+@inline @overflow(wrap)
+pub fn Car.inside(q: Car, x: f32, y: f32) -> bool {
+    let dx = x - q.x
+    let dy = y - q.y
+    let a = (dx * q.c + dy * q.s + 1.4) / 0.03
+    if a < 0.0 || a >= 94.0 { return false }
+    std.f32.abs(dy * q.c - dx * q.s) < OUTLINE[a.to_u32().to_u64()]
+}
+
+/// Steer for a point. The tyres hold the car along its heading only so well, so quick turns slide.
+pub fn Car.chase(q: Car, tx: f32, ty: f32, dt: f32) -> Car {
+    let dx = tx - q.x
+    let dy = ty - q.y
+    let far = std.f32.sqrt(dx * dx + dy * dy)
+    let ahead = q.vx * q.c + q.vy * q.s
+    let aside = q.vy * q.c - q.vx * q.s
+    let off = if far > 0.05 { std.f32.atan2(dy * q.c - dx * q.s, dx * q.c + dy * q.s) } else { 0.0 }
+    let want = cl(2.2 * (far - 0.35), 0.0, TOP) * (0.35 + 0.65 * std.f32.max(0.0, std.f32.cos(off)))
+    let ahead = ahead + (want - ahead) * (1.0 - std.f32.exp(-dt * (if want > ahead { 2.4f32 } else { 4.0f32 })))
+    let aside = aside * std.f32.exp(-dt * GRIP)
+    let steer = cl(4.5 * off, -TURN, TURN) * cl(0.6 * ahead, 0.0, 1.0)
+    let spin = q.spin + (steer - q.spin) * (1.0 - std.f32.exp(-dt * 9.0))
+    let vx = ahead * q.c - aside * q.s
+    let vy = ahead * q.s + aside * q.c
+    let yaw = q.yaw + dt * spin
+    Car { x: q.x + dt * vx, y: q.y + dt * vy, yaw, vx, vy, spin, t: q.t + dt, c: std.f32.cos(yaw), s: std.f32.sin(yaw), ..q }
+}

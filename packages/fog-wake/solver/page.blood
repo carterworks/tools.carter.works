@@ -1,0 +1,55 @@
+/// The page's side of the solver. Blood keeps nothing between calls: the page owns every table and passes them in.
+namespace fog
+
+const SWEEPS: u64 = 24
+const SEED: u32 = 1999
+
+@export("fog_bed")
+pub fn fog_bed(mut rho: [f32], mut rest: [f32], nx: u32, ny: u32, h: f32) {
+    bed(mut rest, Grid.new(nx.to_u64(), ny.to_u64()), h, SEED)
+    let _ = std.slice.copy_from(mut rho, rest)
+}
+
+@export("fog_start")
+pub fn fog_start(mut table: [f32], x: f32, y: f32, yaw: f32) {
+    std.slice.fill(mut table, 0.0f32)
+    table[0] = x
+    table[1] = y
+    table[2] = yaw
+    table[8] = 0.5
+}
+
+/// One step of `dt` seconds with the car chasing `tx, ty`. Grid sizes and `h` are the wind's; fog is `detail` times finer.
+@export("fog_step")
+pub fn fog_step(mut table: [f32], mut u: [f32], mut v: [f32], mut solid: [u8], mut est: [f32], mut a: [f32], mut b: [f32], mut red: [f32], mut black: [f32], mut dred: [f32], mut dblack: [f32], mut ored: [f32], mut oblack: [f32], mut rho: [f32], mut fest: [f32], mut low: [f32], mut high: [f32], mut fout: [f32], rest: [f32], nx: u32, ny: u32, detail: u32, h: f32, dt: f32, tx: f32, ty: f32, swirl: f32, dye: f32) {
+    let g = Grid.new(nx.to_u64(), ny.to_u64())
+    let detail = detail.to_u64()
+    let fine = Grid.new(g.nx * detail, g.ny * detail)
+    let fh = h / detail.to_f32()
+    let q = shed(Car.load(table).chase(tx, ty, dt), mut table, dt, swirl, SEED)
+    q.store(mut table)
+    mark(mut solid, g, h, q)
+    walls(mut u, mut v, solid, g, h, q)
+    advect(mut u, mut v, g, dt / h, mut est, mut a, mut b)
+    stir(mut u, mut v, solid, g, h, dt, table, q.t)
+    let keep = std.f32.exp(-0.25 * dt)
+    settle(mut u, keep)
+    settle(mut v, keep)
+    walls(mut u, mut v, solid, g, h, q)
+    project(mut u, mut v, solid, g, h, SWEEPS, mut red, mut black, mut dred, mut dblack, mut ored, mut oblack)
+    feed(mut rho, fine, fh, dt, dye, table, q, SEED)
+    drift(u, v, g, dt / h, mut a, mut b)
+    move_fog(mut rho, fine, a, b, g, detail, mut fest, mut low, mut high, mut fout)
+    heal(mut rho, rest, 1.0 - std.f32.exp(-dt / 14.0))
+    clear(mut rho, fine, fh, q)
+}
+
+@export("fog_paint")
+pub fn fog_paint(mut fog: [u8], mut spin: [u8], rho: [f32], u: [f32], v: [f32], nx: u32, ny: u32, h: f32) {
+    paint(mut fog, rho, mut spin, u, v, Grid.new(nx.to_u64(), ny.to_u64()), h)
+}
+
+@export("fog_leak")
+pub fn fog_leak(u: [f32], v: [f32], solid: [u8], nx: u32, ny: u32, step: f32) -> f32 {
+    leak(u, v, solid, Grid.new(nx.to_u64(), ny.to_u64()), step)
+}

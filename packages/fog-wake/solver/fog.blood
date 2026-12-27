@@ -1,0 +1,108 @@
+/// The fog itself, on a grid `detail` times finer than the wind's, and the picture it hands the page.
+namespace fog
+
+@overflow(wrap)
+pub fn bed(mut out: [f32], fine: Grid, h: f32, seed: u32) {
+    for j in 0..fine.ny {
+        let y = j.to_f32() * h
+        for i in 0..fine.nx {
+            let x = i.to_f32() * h
+            let a = 0.9 * fbm(0.5 * x, 0.5 * y, 2, seed)
+            let b = 0.9 * fbm(0.5 * x + 31.0, 0.5 * y, 2, seed)
+            let bank = cl(0.5 + 1.2 * fbm(0.4 * x + a, 0.4 * y + b, 4, seed), 0.0, 1.2)
+            let wisp = cl(0.9 + 1.1 * fbm(1.3 * x + 2.5 * a, 1.3 * y + 2.5 * b, 3, seed), 0.1, 1.6)
+            out[j * fine.nx + i] = bank * wisp
+        }
+    }
+}
+
+/// One coarse row of drift between rows `j` and `j + 1`, spread over the fine cells above it.
+@overflow(wrap)
+priv fn spread(d: [f32], g: Grid, detail: u64, j: u64, b: f32, mut out: [f32]) {
+    let near = d[j * g.nx..(j + 1) * g.nx]
+    let far = d[(j + 1) * g.nx..(j + 2) * g.nx]
+    let scale = detail.to_f32()
+    let lead = detail / 2
+    let start = if detail % 2 == 0 { 0.5f32 } else { 0.0f32 }
+    let from = scale * (near[0] + b * (far[0] - near[0]))
+    for i in 0..lead { out[i] = from }
+    for k in 0..g.nx - 1 {
+        let to = scale * (near[k + 1] + b * (far[k + 1] - near[k + 1]))
+        let step = (to - from) / scale
+        let x = from + start * step
+        for i in lead + k * detail..lead + (k + 1) * detail { out[i] = x; x += step }
+        from = to
+    }
+    for i in lead + (g.nx - 1) * detail..out.len() { out[i] = from }
+}
+
+/// Carry the fog along the wind, its drift read between the wind's own cells. Border fog belongs to the wall.
+@overflow(wrap)
+pub fn move_fog(mut rho: [f32], fine: Grid, dx: [f32], dy: [f32], g: Grid, detail: u64, mut est: [f32], mut low: [f32], mut high: [f32], mut out: [f32]) {
+    let shift = 0.5 / detail.to_f32() - 0.5
+    let mx = Vec.filled(fine.nx, 0.0f32)
+    let my = Vec.filled(fine.nx, 0.0f32)
+    // Fog pressed against a wall is squeezed into layers thinner than a cell, which sharpening turns into stripes.
+    let soft = 1.0 / (12 * detail).to_f32()
+    for back in [true, false] {
+        for j in 0..fine.ny {
+            let row = cl(j.to_u32().to_f32() / detail.to_f32() + shift, 0.0, g.my)
+            let k = row.to_u32()
+            spread(dx, g, detail, k.to_u64(), row - k.to_f32(), mut mx)
+            spread(dy, g, detail, k.to_u64(), row - k.to_f32(), mut my)
+            let y = four(j.to_u32().to_f32())
+            let o = j * fine.nx
+            let rim = std.num.min(j, fine.ny - 1 - j)
+            for n in 0..fine.nx / 4 {
+                let i = 4 * n
+                let x = run(i)
+                let bx = std.simd.f32x4.load_slice(mx, i)
+                let by = std.simd.f32x4.load_slice(my, i)
+                if back {
+                    let from = taps(rho, fine, sub(x, bx), sub(y, by))
+                    std.simd.f32x4.store_slice(from.blend(), mut est, o + i)
+                    std.simd.f32x4.store_slice(from.low(), mut low, o + i)
+                    std.simd.f32x4.store_slice(from.high(), mut high, o + i)
+                    continue
+                }
+                let sharp = 0.5 * std.f32.min(1.0, soft * std.num.min(rim, std.num.min(i, fine.nx - 4 - i)).to_u32().to_f32())
+                let again = taps(est, fine, add(x, bx), add(y, by)).blend()
+                let better = add(std.simd.f32x4.load_slice(est, o + i), mul(four(sharp), sub(std.simd.f32x4.load_slice(rho, o + i), again)))
+                std.simd.f32x4.store_slice(within(better, std.simd.f32x4.load_slice(low, o + i), std.simd.f32x4.load_slice(high, o + i)), mut out, o + i)
+            }
+        }
+    }
+    let _ = std.slice.copy_from(mut rho, out)
+}
+
+/// Fog creeps back to where it lay.
+@overflow(wrap)
+pub fn heal(mut rho: [f32], bed: [f32], rate: f32) {
+    for c in 0..rho.len() { rho[c] = rho[c] + rate * (bed[c] - rho[c]) }
+}
+
+/// No fog rides inside the car, so it leaves clear air behind for the wake to fold in.
+@overflow(wrap)
+pub fn clear(mut rho: [f32], fine: Grid, h: f32, q: Car) {
+    let i1 = cl((q.x + REACH) / h, 0.0, fine.mx).to_u64()
+    let j1 = cl((q.y + REACH) / h, 0.0, fine.my).to_u64()
+    for j in cl((q.y - REACH) / h, 0.0, fine.my).to_u64()..j1 {
+        for i in cl((q.x - REACH) / h, 0.0, fine.mx).to_u64()..i1 {
+            if q.inside((i.to_f32() + 0.5) * h, (j.to_f32() + 0.5) * h) { rho[j * fine.nx + i] = 0.0 }
+        }
+    }
+}
+
+@inline(always)
+priv fn byte(x: f32) -> u8 { cl(255.0 * x + 0.5, 0.0, 255.0).to_u32().to_u8() }
+
+@overflow(wrap)
+pub fn paint(mut fog: [u8], rho: [f32], mut spin: [u8], u: [f32], v: [f32], g: Grid, h: f32) {
+    for c in 0..rho.len() { fog[c] = byte(rho[c] / 1.5) }
+    for j in 1..g.ny {
+        for i in 1..g.nx {
+            let c = j * g.nx + i
+            spin[c] = byte(0.5 + (v[c] - v[c - 1] - u[c] + u[c - g.nx]) / (h * 60.0))
+        }
+    }
+}

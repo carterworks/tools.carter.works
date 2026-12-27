@@ -13,6 +13,7 @@ their `package.json`; the build copies it and the dev server serves it locally.
 | `@tools/home`                      | `/`                           |
 | `@tools/claude-code-buddy-creator` | `/claude-code-buddy-creator/` |
 | `@tools/discord-text-image-worker` | `/discord-text-image-worker/` |
+| `@tools/fog-wake`                  | `/fog-wake/`                  |
 | `@tools/gamebook-viewer`           | `/gamebook-viewer/`           |
 | `@tools/halftone-painting`         | `/halftone-painting/`         |
 | `@tools/text-image`                | `/text`                       |
@@ -39,6 +40,21 @@ reloads the browser after changes. Set `PORT` to use another port.
 
 To add a tool, create a package under `packages/`, add it to the dependencies
 and route map in `packages/site`, then run `pnpm install`.
+
+### Fog Wake's solver
+
+The fluid solver in `packages/fog-wake/solver` is written in
+[Blood](https://blood-lang.org). CI has no Blood compiler, so the built
+`public/fog.wasm` is committed. After changing a `.blood` file, rebuild it:
+
+```sh
+pnpm --filter @tools/fog-wake build:solver
+pnpm --filter @tools/fog-wake test
+```
+
+`build:solver` runs the solver's own tests first. With Nix it fetches Blood
+0.0.23 and LLVM by itself; otherwise put `blood`, `clang` and `wasm-ld` on
+`PATH`.
 
 ## Deployment
 

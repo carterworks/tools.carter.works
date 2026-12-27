@@ -1,0 +1,2 @@
+/// `fog`: the ground fog solver from the car film, laid flat so one browser thread can run it live.
+Package { name: "fog", ffi: Ffi { symbols: ["fog_bed", "fog_start", "fog_step", "fog_paint", "fog_leak"] } }

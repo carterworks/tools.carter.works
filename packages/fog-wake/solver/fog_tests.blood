@@ -1,0 +1,107 @@
+namespace fog
+
+const N: u64 = 64
+const H: f32 = 0.07
+
+priv fn parked(x: f32, y: f32) -> Car { Car { x, y, yaw: 0.0, vx: 0.0, vy: 0.0, spin: 0.0, t: 0.0, gone: 0.0, gap: 0.5, shed: 0.0, c: 1.0, s: 0.0 } }
+priv fn blank(n: u64) -> Vec<f32> { Vec.filled(n, 0.0f32) }
+
+test "projection takes the divergence out of a random wind around a moving car" {
+    let g = Grid.new(N, N)
+    let n = g.cells()
+    let m = g.half() * N
+    let q = Car { vx: 5.0, vy: 1.0, spin: 0.8, ..parked(2.2, 2.2) }
+    let u = blank(n)
+    let v = blank(n)
+    for j in 0..N {
+        for i in 0..N {
+            u[j * N + i] = 2.0 * fbm(0.2 * i.to_f32(), 0.2 * j.to_f32(), 3, 1)
+            v[j * N + i] = 2.0 * fbm(0.2 * i.to_f32(), 0.2 * j.to_f32(), 3, 2)
+        }
+    }
+    let solid = Vec.filled(n, 0u8)
+    mark(mut solid, g, H, q)
+    walls(mut u, mut v, solid, g, H, q)
+    let before = leak(u, v, solid, g, 1.0)
+    let (red, black, dred, dblack, ored, oblack) = (blank(m), blank(m), blank(m), blank(m), blank(m), blank(m))
+    project(mut u, mut v, solid, g, H, 2000, mut red, mut black, mut dred, mut dblack, mut ored, mut oblack)
+    let after = leak(u, v, solid, g, 1.0)
+    assert before > 0.1
+    assert after < 0.001 * before
+}
+
+test "air at the car's skin keeps the car's speed" {
+    let g = Grid.new(N, N)
+    let q = Car { vx: 5.0, vy: 1.0, ..parked(2.2, 2.2) }
+    let (u, v) = (blank(g.cells()), blank(g.cells()))
+    let solid = Vec.filled(g.cells(), 0u8)
+    mark(mut solid, g, H, q)
+    walls(mut u, mut v, solid, g, H, q)
+    let inside = 0u64
+    for j in 1..N - 1 {
+        for i in 1..N - 1 {
+            let c = j * N + i
+            if solid[c] == 0u8 { continue }
+            inside += 1
+            assert u[c] == 5.0 && u[c + 1] == 5.0 && v[c] == 1.0 && v[c + N] == 1.0
+        }
+    }
+    let area = inside.to_f32() * H * H
+    assert area > 3.6 && area < 4.2
+}
+
+test "taps match plain bilinear sampling, edges and whole cells included" {
+    let g = Grid.new(8, 8)
+    let f = [chance(i.to_i32(), 0, 3) for i in 0u64..64u64]
+    for k in 0i32..200i32 {
+        let x = std.simd.f32x4.from_array([8.0 * chance(k, 1, 5) - 0.5, (k % 8).to_f32(), -1.0, 9.0])
+        let y = std.simd.f32x4.from_array([8.0 * chance(k, 2, 5) - 0.5, (k % 7).to_f32(), 3.5, 2.25])
+        let got = taps(f, g, x, y).blend()
+        for lane in 0u64..4u64 {
+            let px = cl(std.simd.f32x4.lane(x, lane), 0.0, g.mx)
+            let py = cl(std.simd.f32x4.lane(y, lane), 0.0, g.my)
+            let (i, j) = (px.to_u64(), py.to_u64())
+            let (a, b) = (px - i.to_f32(), py - j.to_f32())
+            let want = (f[j * 8 + i] * (1.0 - a) + f[j * 8 + i + 1] * a) * (1.0 - b) + (f[j * 8 + 8 + i] * (1.0 - a) + f[j * 8 + 9 + i] * a) * b
+            assert std.f32.abs(std.simd.f32x4.lane(got, lane) - want) < 0.00001
+        }
+    }
+}
+
+test "a steady wind carries fog the right way and the right distance" {
+    let g = Grid.new(N, N)
+    let detail = 3u64
+    let fine = Grid.new(N * detail, N * detail)
+    let rho = blank(fine.cells())
+    for j in 0..fine.ny {
+        for i in 0..fine.nx {
+            let (x, y) = (i.to_f32() - 60.0, j.to_f32() - 90.0)
+            rho[j * fine.nx + i] = std.f32.exp(-(x * x + y * y) / 60.0)
+        }
+    }
+    let dx = Vec.filled(g.cells(), 0.5f32)
+    let dy = Vec.filled(g.cells(), -0.25f32)
+    let (est, low, high, out) = (blank(fine.cells()), blank(fine.cells()), blank(fine.cells()), blank(fine.cells()))
+    for _ in 0..40 { move_fog(mut rho, fine, dx, dy, g, detail, mut est, mut low, mut high, mut out) }
+    let (sum, mx, my, peak) = (0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    for j in 0..fine.ny {
+        for i in 0..fine.nx {
+            let r = rho[j * fine.nx + i]
+            sum += r
+            mx += r * i.to_f32()
+            my += r * j.to_f32()
+            peak = std.f32.max(peak, r)
+        }
+    }
+    assert std.f32.abs(mx / sum - 120.0) < 0.2
+    assert std.f32.abs(my / sum - 60.0) < 0.2
+    assert peak > 0.9 && peak <= 1.0
+}
+
+test "the car reaches its target and stops" {
+    let q = parked(2.0, 2.0)
+    for _ in 0..600 { q = q.chase(9.0, 7.0, 1.0 / 60.0) }
+    let (dx, dy) = (q.x - 9.0, q.y - 7.0)
+    assert dx * dx + dy * dy < 0.36
+    assert q.speed() < 0.1
+}

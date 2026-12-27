@@ -1,0 +1,11 @@
+{
+  "name": "@tools/fog-wake",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node ../../scripts/build-static.mjs",
+    "build:solver": "sh solver/build.sh",
+    "test": "node --test"
+  }
+}
